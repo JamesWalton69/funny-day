@@ -1,6 +1,30 @@
 let ws = null;
 let reconnectTimer = null;
 let totalLoggedEvents = 0;
+let lastLeaderboardJson = "";
+let lastLeaderboardUpdate = 0;
+let isHudOverlayEnabled = true;
+
+// Cache of DOM elements to eliminate continuous querySelector lookups
+const domCache = {
+  stateBadge: null,
+  roundCounter: null,
+  timerDisplay: null,
+  leaderboardList: null,
+  eventsTicker: null,
+  eventCountBadge: null,
+  hudToggleBtn: null
+};
+
+function initDomCache() {
+  domCache.stateBadge = document.getElementById("matchStateBadge");
+  domCache.roundCounter = document.getElementById("roundCounter");
+  domCache.timerDisplay = document.getElementById("timerDisplay");
+  domCache.leaderboardList = document.getElementById("leaderboardList");
+  domCache.eventsTicker = document.getElementById("eventsTicker");
+  domCache.eventCountBadge = document.getElementById("eventCountBadge");
+  domCache.hudToggleBtn = document.getElementById("btnToggleHud");
+}
 
 function initWebSocket() {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -39,121 +63,160 @@ function updateDashboard(payload) {
   const gameState = payload.game_state || {};
   const poses = payload.player_poses || {};
   const newEvents = payload.new_events || [];
+  const now = performance.now();
 
-  // 1. Update Match Status Badge & Timers
-  const stateBadge = document.getElementById("matchStateBadge");
-  const stateName = gameState.match_state || "LOBBY";
-  stateBadge.innerText = stateName;
-  stateBadge.className = `match-status-badge status-${stateName.toLowerCase()}`;
+  // 1. Update Match Status Badge & Timers (Skip if unchanged to avoid layout thrashing)
+  if (domCache.stateBadge) {
+    const stateName = gameState.match_state || "LOBBY";
+    if (domCache.stateBadge.dataset.state !== stateName) {
+      domCache.stateBadge.dataset.state = stateName;
+      domCache.stateBadge.textContent = stateName;
+      domCache.stateBadge.className = `match-status-badge status-${stateName.toLowerCase()}`;
+    }
+  }
 
-  const roundCounter = document.getElementById("roundCounter");
-  const curRound = gameState.current_round || 0;
-  const totRound = gameState.total_rounds || 40;
-  roundCounter.innerText = `ROUND: ${curRound} / ${totRound}`;
+  if (domCache.roundCounter) {
+    const curRound = gameState.current_round || 0;
+    const totRound = gameState.total_rounds || 40;
+    const roundStr = `ROUND ${curRound} / ${totRound}`;
+    if (domCache.roundCounter.textContent !== roundStr) {
+      domCache.roundCounter.textContent = roundStr;
+    }
+  }
 
-  const timerDisplay = document.getElementById("timerDisplay");
-  const activeSec = Math.floor(gameState.active_play_time || 0);
-  const mins = String(Math.floor(activeSec / 60)).padStart(2, "0");
-  const secs = String(activeSec % 60).padStart(2, "0");
-  timerDisplay.innerText = `${mins}:${secs}`;
+  if (domCache.timerDisplay) {
+    const activeSec = Math.floor(gameState.active_play_time || 0);
+    const mins = String(Math.floor(activeSec / 60)).padStart(2, "0");
+    const secs = String(activeSec % 60).padStart(2, "0");
+    const timerStr = `${mins}:${secs}`;
+    if (domCache.timerDisplay.textContent !== timerStr) {
+      domCache.timerDisplay.textContent = timerStr;
+    }
+  }
 
-  // 2. Update 6-Player Cards
+  // 2. Update 6-Player Cards (Fast granular DOM property updates)
   const leaderboard = gameState.leaderboard || [];
-  leaderboard.forEach((player) => {
+  for (let i = 0; i < leaderboard.length; i++) {
+    const player = leaderboard[i];
     const pid = player.player_id;
     const pose = poses[pid] || {};
 
     // Rank Badge
     const rankEl = document.getElementById(`pRank${pid}`);
-    if (rankEl) {
-      rankEl.innerText = player.rank;
+    if (rankEl && rankEl.textContent !== String(player.rank)) {
+      rankEl.textContent = player.rank;
       rankEl.className = `rank-badge rank-${Math.min(3, player.rank)}`;
     }
 
     // Name
     const nameEl = document.getElementById(`pName${pid}`);
-    if (nameEl) nameEl.innerText = player.name;
+    if (nameEl && nameEl.textContent !== player.name) {
+      nameEl.textContent = player.name;
+    }
 
     // Penalty Pill
     const penEl = document.getElementById(`pPenalty${pid}`);
-    if (penEl) penEl.innerText = `${player.penalty_score.toFixed(1)} pts`;
+    if (penEl) {
+      const penText = `${player.penalty_score.toFixed(1)} pts`;
+      if (penEl.textContent !== penText) penEl.textContent = penText;
+    }
 
     // Gaze State Pill
     const gazeEl = document.getElementById(`pGazePill${pid}`);
     if (gazeEl) {
       const gState = pose.gaze_state || "FACE_NOT_DETECTED";
-      gazeEl.innerText = gState;
-      gazeEl.className = `gaze-status-pill ${getGazePillClass(gState)}`;
+      if (gazeEl.textContent !== gState) {
+        gazeEl.textContent = gState;
+        gazeEl.className = `gaze-status-pill ${getGazePillClass(gState)}`;
+      }
     }
 
     // Attention Bar
     const attEl = document.getElementById(`pAttention${pid}`);
     const attBar = document.getElementById(`pAttentionBar${pid}`);
-    if (attEl) attEl.innerText = `${player.tv_attention_pct.toFixed(1)}%`;
+    const attText = `${player.tv_attention_pct.toFixed(0)}%`;
+    if (attEl && attEl.textContent !== attText) attEl.textContent = attText;
     if (attBar) attBar.style.width = `${player.tv_attention_pct}%`;
 
     // Streaks & Look aways
     const streakEl = document.getElementById(`pStreak${pid}`);
-    if (streakEl) streakEl.innerText = `${player.current_look_streak_sec.toFixed(1)}s`;
+    if (streakEl) {
+      const streakText = `${player.current_look_streak_sec.toFixed(1)}s`;
+      if (streakEl.textContent !== streakText) streakEl.textContent = streakText;
+    }
 
     const lookAwayEl = document.getElementById(`pLookAways${pid}`);
-    if (lookAwayEl) lookAwayEl.innerText = player.look_away_count;
+    if (lookAwayEl && lookAwayEl.textContent !== String(player.look_away_count)) {
+      lookAwayEl.textContent = player.look_away_count;
+    }
 
     // Euler angles
     const yawEl = document.getElementById(`pYaw${pid}`);
     const pitchEl = document.getElementById(`pPitch${pid}`);
     const rollEl = document.getElementById(`pRoll${pid}`);
-    if (yawEl) yawEl.innerText = `${(pose.yaw || 0) >= 0 ? '+' : ''}${(pose.yaw || 0).toFixed(1)}°`;
-    if (pitchEl) pitchEl.innerText = `${(pose.pitch || 0) >= 0 ? '+' : ''}${(pose.pitch || 0).toFixed(1)}°`;
-    if (rollEl) rollEl.innerText = `${(pose.roll || 0) >= 0 ? '+' : ''}${(pose.roll || 0).toFixed(1)}°`;
-  });
-
-  // 3. Update Sidebar Leaderboard
-  const lbList = document.getElementById("leaderboardList");
-  if (lbList && leaderboard.length > 0) {
-    lbList.innerHTML = leaderboard.map(p => `
-      <div class="leaderboard-item">
-        <div style="display:flex; align-items:center; gap:8px;">
-          <div class="rank-badge rank-${Math.min(3, p.rank)}">${p.rank}</div>
-          <span style="font-weight:700; font-size:0.85rem;">${p.name}</span>
-        </div>
-        <div style="text-align:right;">
-          <div style="font-weight:800; font-size:0.9rem; color:#f87171;">${p.penalty_score.toFixed(1)}</div>
-          <div style="font-size:0.7rem; color:#10b981;">${p.tv_attention_pct.toFixed(0)}% Attn</div>
-        </div>
-      </div>
-    `).join("");
+    if (yawEl) yawEl.textContent = `${(pose.yaw || 0) >= 0 ? '+' : ''}${(pose.yaw || 0).toFixed(1)}°`;
+    if (pitchEl) pitchEl.textContent = `${(pose.pitch || 0) >= 0 ? '+' : ''}${(pose.pitch || 0).toFixed(1)}°`;
+    if (rollEl) rollEl.textContent = `${(pose.roll || 0) >= 0 ? '+' : ''}${(pose.roll || 0).toFixed(1)}°`;
   }
 
-  // 4. Append New Reaction Events to Ticker
-  if (newEvents && newEvents.length > 0) {
-    const ticker = document.getElementById("eventsTicker");
-    newEvents.forEach(ev => {
+  // 3. Update Sidebar Leaderboard (Throttled to 4 Hz to completely eliminate UI lag)
+  if (domCache.leaderboardList && leaderboard.length > 0 && (now - lastLeaderboardUpdate > 250)) {
+    lastLeaderboardUpdate = now;
+    const currentJson = JSON.stringify(leaderboard.map(p => [p.player_id, p.rank, p.penalty_score, p.tv_attention_pct]));
+    if (currentJson !== lastLeaderboardJson) {
+      lastLeaderboardJson = currentJson;
+      domCache.leaderboardList.innerHTML = leaderboard.map(p => `
+        <div class="leaderboard-item rank-item-${Math.min(3, p.rank)}">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <div class="rank-badge rank-${Math.min(3, p.rank)}">${p.rank}</div>
+            <span style="font-weight:700; font-size:0.88rem; color:#f8fafc;">${p.name}</span>
+          </div>
+          <div style="text-align:right;">
+            <div style="font-weight:800; font-size:0.92rem; color:#f87171;">${p.penalty_score.toFixed(1)}</div>
+            <div style="font-size:0.72rem; color:#34d399;">${p.tv_attention_pct.toFixed(0)}% Attn</div>
+          </div>
+        </div>
+      `).join("");
+    }
+  }
+
+  // 4. Append New Reaction Events to Ticker (Capped at 30 items)
+  if (newEvents && newEvents.length > 0 && domCache.eventsTicker) {
+    const emptyState = domCache.eventsTicker.querySelector(".empty-state");
+    if (emptyState) emptyState.remove();
+
+    for (let i = 0; i < newEvents.length; i++) {
+      const ev = newEvents[i];
       totalLoggedEvents++;
       const evDiv = document.createElement("div");
       evDiv.className = `event-item ${getEventCssClass(ev.event_type)}`;
       evDiv.innerHTML = `
         <div style="display:flex; justify-content:space-between; font-weight:700;">
-          <span>Player ${ev.player_id}: ${formatEventType(ev.event_type)}</span>
-          <span style="color:#f59e0b;">Int: ${(ev.intensity * 100).toFixed(0)}%</span>
+          <span style="color:#f1f5f9;">P${ev.player_id}: ${formatEventType(ev.event_type)}</span>
+          <span style="color:#f59e0b; font-size:0.75rem;">${(ev.intensity * 100).toFixed(0)}% INT</span>
         </div>
-        <div style="color:#cbd5e1; font-size:0.74rem;">${ev.description}</div>
+        <div style="color:#94a3b8; font-size:0.74rem;">${ev.description}</div>
         <div class="event-meta">
-          <span>Game Time: ${ev.game_time_sec.toFixed(1)}s</span>
+          <span>Game: ${ev.game_time_sec.toFixed(1)}s</span>
           <span>Round #${ev.video_round}</span>
         </div>
       `;
-      // Insert at top
-      if (ticker.firstChild) {
-        ticker.insertBefore(evDiv, ticker.firstChild);
-      } else {
-        ticker.appendChild(evDiv);
-      }
-    });
 
-    // Update count badge
-    const badge = document.getElementById("eventCountBadge");
-    if (badge) badge.innerText = totalLoggedEvents;
+      if (domCache.eventsTicker.firstChild) {
+        domCache.eventsTicker.insertBefore(evDiv, domCache.eventsTicker.firstChild);
+      } else {
+        domCache.eventsTicker.appendChild(evDiv);
+      }
+    }
+
+    // Cap ticker DOM nodes so browser performance remains instantaneous
+    while (domCache.eventsTicker.children.length > 30) {
+      domCache.eventsTicker.removeChild(domCache.eventsTicker.lastChild);
+    }
+
+    if (domCache.eventCountBadge) {
+      domCache.eventCountBadge.textContent = totalLoggedEvents;
+    }
   }
 }
 
@@ -199,6 +262,45 @@ async function triggerSkip() {
 async function triggerReset() {
   if (confirm("Reset match session and clear all scores?")) {
     await fetch("/api/reset", { method: "POST" });
+    lastLeaderboardJson = "";
+    totalLoggedEvents = 0;
+    if (domCache.eventCountBadge) domCache.eventCountBadge.textContent = "0";
+    if (domCache.eventsTicker) {
+      domCache.eventsTicker.innerHTML = '<div class="empty-state">No reaction events logged yet.</div>';
+    }
+  }
+}
+
+async function toggleHudOverlay() {
+  try {
+    const res = await fetch("/api/hud/toggle", { method: "POST" });
+    const data = await res.json();
+    isHudOverlayEnabled = data.show_decorations;
+    updateHudButtonState();
+  } catch (e) {
+    console.error("Failed to toggle HUD decorations:", e);
+  }
+}
+
+async function checkHudStatus() {
+  try {
+    const res = await fetch("/api/hud/status");
+    const data = await res.json();
+    isHudOverlayEnabled = data.show_decorations;
+    updateHudButtonState();
+  } catch (e) {
+    console.error("Failed to fetch HUD status:", e);
+  }
+}
+
+function updateHudButtonState() {
+  if (!domCache.hudToggleBtn) return;
+  if (isHudOverlayEnabled) {
+    domCache.hudToggleBtn.classList.add("active");
+    domCache.hudToggleBtn.textContent = "👁 HUD Overlays ON";
+  } else {
+    domCache.hudToggleBtn.classList.remove("active");
+    domCache.hudToggleBtn.textContent = "👁 Overlays Minimal";
   }
 }
 
@@ -227,7 +329,7 @@ function closeAdbModal() {
 
 async function refreshAdbStatus() {
   const box = document.getElementById("adbDetails");
-  box.innerText = "Querying connected ADB devices...";
+  box.textContent = "Querying connected ADB devices...";
   try {
     const res = await fetch("/api/adb/status");
     const data = await res.json();
@@ -245,22 +347,22 @@ async function refreshAdbStatus() {
         text += ` - ${f}\n`;
       });
     }
-    box.innerText = text;
+    box.textContent = text;
   } catch (e) {
-    box.innerText = `Error: ${e.message}`;
+    box.textContent = `Error: ${e.message}`;
   }
 }
 
 async function runAdbSetup() {
   const box = document.getElementById("adbDetails");
-  box.innerText = "Configuring USB port forwarding for Phone 1 & Phone 2...";
+  box.textContent = "Configuring USB port forwarding for Phone 1 & Phone 2...";
   try {
     const res = await fetch("/api/adb/setup", { method: "POST" });
     const data = await res.json();
-    box.innerText = JSON.stringify(data, null, 2);
+    box.textContent = JSON.stringify(data, null, 2);
     setTimeout(refreshAdbStatus, 1500);
   } catch (e) {
-    box.innerText = `Setup Error: ${e.message}`;
+    box.textContent = `Setup Error: ${e.message}`;
   }
 }
 
@@ -340,6 +442,8 @@ async function swapCameras(camA, camB) {
 
 // Initialize on DOM load
 document.addEventListener("DOMContentLoaded", () => {
+  initDomCache();
   initWebSocket();
+  checkHudStatus();
   loadAvailableCameras();
 });

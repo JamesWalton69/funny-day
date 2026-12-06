@@ -374,73 +374,88 @@ class PoseTracker:
         frame: np.ndarray,
         left_player: PlayerPoseData,
         right_player: PlayerPoseData,
-        player_names: Optional[Dict[int, str]] = None
+        player_names: Optional[Dict[int, str]] = None,
+        show_decorations: bool = True
     ) -> np.ndarray:
         """Renders live broadcast HUD overlays onto the camera frame."""
         h, w = frame.shape[:2]
         vis = frame.copy()
 
-        # Slot Divider Line
-        cv2.line(vis, (w // 2, 0), (w // 2, h), (70, 70, 70), 1, cv2.LINE_AA)
+        # Slot Divider Line: Prominent, perfectly centered, separating left & right players
+        center_x = w // 2
+        # Clean subtle dark boundary backing + vibrant cyan/blue dividing line
+        cv2.line(vis, (center_x, 0), (center_x, h), (15, 23, 42), 4, cv2.LINE_AA)
+        cv2.line(vis, (center_x, 0), (center_x, h), (56, 189, 248), 2, cv2.LINE_AA)
+        # Accent notches at top and bottom of the divider
+        cv2.circle(vis, (center_x, 8), 4, (56, 189, 248), -1)
+        cv2.circle(vis, (center_x, h - 8), 4, (56, 189, 248), -1)
 
         # State Colors (BGR)
         state_colors = {
-            GazeState.FACING_TV: (0, 220, 80),          # Vibrant Green
-            GazeState.LOOKING_DOWN: (0, 165, 255),       # Amber / Orange
-            GazeState.LOOKING_SIDEWAYS: (0, 200, 255),   # Yellow
-            GazeState.FACING_AWAY: (40, 40, 255),        # Red
-            GazeState.FACE_NOT_DETECTED: (130, 130, 130) # Gray
+            GazeState.FACING_TV: (34, 197, 94),          # Emerald Green
+            GazeState.LOOKING_DOWN: (245, 158, 11),       # Amber / Orange
+            GazeState.LOOKING_SIDEWAYS: (234, 179, 8),   # Yellow
+            GazeState.FACING_AWAY: (239, 68, 68),        # Red
+            GazeState.FACE_NOT_DETECTED: (100, 116, 139) # Slate Gray
         }
 
         for player in [left_player, right_player]:
-            color = state_colors.get(player.gaze_state, (200, 200, 200))
+            color = state_colors.get(player.gaze_state, (148, 163, 184))
             name = (player_names or {}).get(player.player_id, f"Player {player.player_id}")
 
-            # Base X position for player slot HUD text
-            slot_x = 15 if player.slot == "left" else (w // 2 + 15)
+            # Base X position: Strictly FIXED to left slot (12) or right slot (center_x + 12)
+            slot_x = 12 if player.slot == "left" else (center_x + 12)
+            card_w = max(180, min(240, center_x - 24))
 
-            # Player Banner Card
-            cv2.rectangle(vis, (slot_x - 5, 10), (slot_x + 240, 84), (20, 20, 25), -1)
-            cv2.rectangle(vis, (slot_x - 5, 10), (slot_x + 240, 84), color, 2)
+            # Fixed Player Banner Card Background (Dark slate with status border)
+            cv2.rectangle(vis, (slot_x, 10), (slot_x + card_w, 82), (15, 23, 42), -1)
+            cv2.rectangle(vis, (slot_x, 10), (slot_x + card_w, 82), color, 2)
 
-            # Player Name
-            cv2.putText(vis, name, (slot_x, 32),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
+            # Player Badge e.g. "P1" / "P2"
+            p_badge = f"P{player.player_id}"
+            cv2.rectangle(vis, (slot_x + 4, 14), (slot_x + 36, 36), color, -1)
+            cv2.putText(vis, p_badge, (slot_x + 8, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (15, 23, 42), 2, cv2.LINE_AA)
 
-            # State Pill
-            cv2.putText(vis, player.gaze_state.value, (slot_x, 54),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.50, color, 2, cv2.LINE_AA)
+            # Fixed Player Name
+            display_name = name if len(name) <= 14 else name[:12] + ".."
+            cv2.putText(vis, display_name, (slot_x + 44, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2, cv2.LINE_AA)
+
+            # Gaze State Pill
+            cv2.putText(vis, player.gaze_state.value, (slot_x + 6, 52),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.44, color, 2, cv2.LINE_AA)
 
             # Yaw / Pitch / Roll Telemetry
             if player.face_detected:
-                angles_text = f"Y:{player.calibrated_yaw:+.1f} P:{player.calibrated_pitch:+.1f} R:{player.calibrated_roll:+.1f}"
-                cv2.putText(vis, angles_text, (slot_x, 74),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.40, (180, 180, 180), 1, cv2.LINE_AA)
+                angles_text = f"Y:{player.calibrated_yaw:+.1f}  P:{player.calibrated_pitch:+.1f}  R:{player.calibrated_roll:+.1f}"
+                cv2.putText(vis, angles_text, (slot_x + 6, 72),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.38, (203, 213, 225), 1, cv2.LINE_AA)
 
-                # Draw Face Bounding Box
-                x1, y1, x2, y2 = player.bbox
-                cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
+                if show_decorations:
+                    # Draw Face Bounding Box
+                    x1, y1, x2, y2 = player.bbox
+                    cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
 
-                # Draw Nose Center Point
-                nx, ny = player.nose_2d
-                cv2.circle(vis, (nx, ny), 3, (0, 255, 255), -1)
+                    # Draw Nose Center Point
+                    nx, ny = player.nose_2d
+                    cv2.circle(vis, (nx, ny), 3, (0, 255, 255), -1)
 
-                # Draw Iris tracking dots if available
-                if player.left_iris_2d != (0, 0):
-                    cv2.circle(vis, player.left_iris_2d, 3, (255, 255, 0), -1)
-                if player.right_iris_2d != (0, 0):
-                    cv2.circle(vis, player.right_iris_2d, 3, (255, 255, 0), -1)
+                    # Draw Iris tracking dots if available
+                    if player.left_iris_2d != (0, 0):
+                        cv2.circle(vis, player.left_iris_2d, 3, (255, 255, 0), -1)
+                    if player.right_iris_2d != (0, 0):
+                        cv2.circle(vis, player.right_iris_2d, 3, (255, 255, 0), -1)
 
-                # Draw 3D Orientation Vector (combined head + iris gaze line)
-                gaze_len = 50.0
-                rad_yaw = math.radians(player.calibrated_yaw + (player.iris_x_ratio - 0.5) * 40.0)
-                rad_pitch = math.radians(player.calibrated_pitch - (player.iris_y_ratio - 0.5) * 30.0)
-                end_x = int(nx + gaze_len * math.sin(rad_yaw))
-                end_y = int(ny - gaze_len * math.sin(rad_pitch))
-                cv2.arrowedLine(vis, (nx, ny), (end_x, end_y), color, 2, tipLength=0.25)
-
+                    # Draw 3D Orientation Vector (combined head + iris gaze line)
+                    gaze_len = 45.0
+                    rad_yaw = math.radians(player.calibrated_yaw + (player.iris_x_ratio - 0.5) * 40.0)
+                    rad_pitch = math.radians(player.calibrated_pitch - (player.iris_y_ratio - 0.5) * 30.0)
+                    end_x = int(nx + gaze_len * math.sin(rad_yaw))
+                    end_y = int(ny - gaze_len * math.sin(rad_pitch))
+                    cv2.arrowedLine(vis, (nx, ny), (end_x, end_y), color, 2, tipLength=0.25)
             else:
-                cv2.putText(vis, "FACE MISSING", (slot_x, 74),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (120, 120, 120), 1, cv2.LINE_AA)
+                cv2.putText(vis, "READY / SEARCHING...", (slot_x + 6, 72),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.38, (100, 116, 139), 1, cv2.LINE_AA)
 
         return vis

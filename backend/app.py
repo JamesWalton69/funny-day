@@ -4,8 +4,9 @@ import json
 import threading
 import time
 import sys
+import concurrent.futures
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 # Safe UTF-8 encoding for Windows console
 if hasattr(sys.stdout, "reconfigure"):
@@ -44,7 +45,16 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 config = load_config()
 adb_mgr = ADBManager()
 video_mgr = VideoManager(video_dir=VIDEOS_DIR, target_count=config.get("match", {}).get("total_videos", 40))
-pose_tracker = PoseTracker(gaze_thresholds=config.get("gaze_thresholds"))
+
+# Parallel PoseTracker per camera stream to eliminate sequential CPU bottlenecks
+pose_trackers: Dict[int, PoseTracker] = {
+    1: PoseTracker(gaze_thresholds=config.get("gaze_thresholds")),
+    2: PoseTracker(gaze_thresholds=config.get("gaze_thresholds")),
+    3: PoseTracker(gaze_thresholds=config.get("gaze_thresholds"))
+}
+# Backward compatibility alias
+pose_tracker = pose_trackers[1]
+
 reaction_detector = ReactionDetector(thresholds=config.get("reaction_thresholds"))
 game_engine = GameEngine(config=config, video_manager=video_mgr)
 camera_mgr = CameraManager(config=config)
@@ -52,14 +62,46 @@ camera_mgr = CameraManager(config=config)
 # WebSocket connection manager
 active_websockets: List[WebSocket] = []
 ws_lock = threading.Lock()
+main_loop: Optional[asyncio.AbstractEventLoop] = None
 
-# Background AI Loop
+# Background AI Loop & Threading
 is_ai_running = False
-ai_thread: threading.Thread = None
+ai_thread: Optional[threading.Thread] = None
+show_hud_decorations: bool = True
+thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="CamWorker")
+
+
+def _process_camera_feed(cam_id: int, p_left: int, p_right: int, player_names: Dict[int, str]):
+    tracker = pose_trackers.get(cam_id)
+    if not tracker:
+        return cam_id, None, None, []
+
+    frame = camera_mgr.get_raw_frame(cam_id)
+    if frame is None:
+        return cam_id, None, None, []
+
+    try:
+        left_pose, right_pose = tracker.process_camera_frame(frame, p_left, p_right)
+        ev_left = reaction_detector.check_player_reactions(
+            left_pose,
+            game_time_sec=game_engine.active_play_time,
+            current_video_round=game_engine.current_round
+        )
+        ev_right = reaction_detector.check_player_reactions(
+            right_pose,
+            game_time_sec=game_engine.active_play_time,
+            current_video_round=game_engine.current_round
+        )
+        annotated = tracker.draw_hud(frame, left_pose, right_pose, player_names, show_decorations=show_hud_decorations)
+        camera_mgr.store_annotated_frame(cam_id, annotated)
+        return cam_id, left_pose, right_pose, ev_left + ev_right
+    except Exception:
+        camera_mgr.store_annotated_frame(cam_id, frame)
+        return cam_id, None, None, []
 
 
 def ai_processing_loop():
-    """Real-time multi-camera tracking & reaction detection thread."""
+    """Real-time parallel multi-camera tracking & reaction detection thread."""
     global is_ai_running
     camera_mgr.start_all()
 
@@ -78,38 +120,22 @@ def ai_processing_loop():
         current_poses: Dict[int, PlayerPoseData] = {}
         all_new_events: List[ReactionEvent] = []
 
-        # Process each camera feed
-        for cam_id, (p_left, p_right) in cam_player_mapping.items():
-            frame = camera_mgr.get_raw_frame(cam_id)
-            if frame is None:
-                continue
+        # Process each camera feed in parallel across the thread pool
+        futures = [
+            thread_pool.submit(_process_camera_feed, cam_id, p_left, p_right, player_names)
+            for cam_id, (p_left, p_right) in cam_player_mapping.items()
+        ]
 
-            # Run 3D head pose and gaze estimation
+        for fut in concurrent.futures.as_completed(futures):
             try:
-                left_pose, right_pose = pose_tracker.process_camera_frame(frame, p_left, p_right)
-                current_poses[p_left] = left_pose
-                current_poses[p_right] = right_pose
-
-                # Check reactions for both players
-                ev_left = reaction_detector.check_player_reactions(
-                    left_pose,
-                    game_time_sec=game_engine.active_play_time,
-                    current_video_round=game_engine.current_round
-                )
-                ev_right = reaction_detector.check_player_reactions(
-                    right_pose,
-                    game_time_sec=game_engine.active_play_time,
-                    current_video_round=game_engine.current_round
-                )
-                all_new_events.extend(ev_left)
-                all_new_events.extend(ev_right)
-
-                # Render HUD onto frame and store
-                annotated = pose_tracker.draw_hud(frame, left_pose, right_pose, player_names)
-                camera_mgr.store_annotated_frame(cam_id, annotated)
-            except Exception as e:
-                # Fallback on frame error
-                camera_mgr.store_annotated_frame(cam_id, frame)
+                cam_id, left_pose, right_pose, events = fut.result()
+                if left_pose and right_pose:
+                    p_left, p_right = cam_player_mapping[cam_id]
+                    current_poses[p_left] = left_pose
+                    current_poses[p_right] = right_pose
+                    all_new_events.extend(events)
+            except Exception:
+                pass
 
         # Game Engine Tick
         tick_result = game_engine.tick(current_poses, all_new_events)
@@ -118,7 +144,8 @@ def ai_processing_loop():
         if tick_result.get("calibration_finished"):
             baselines = tick_result.get("baselines", {})
             for pid, (by, bp, br) in baselines.items():
-                pose_tracker.set_calibration(pid, by, bp, br)
+                for tracker in pose_trackers.values():
+                    tracker.set_calibration(pid, by, bp, br)
             print("Gaze calibration complete! Updated baselines:", baselines)
 
         # Prepare Real-time Telemetry Payload
@@ -142,7 +169,7 @@ def ai_processing_loop():
             "new_events": [e.to_dict() for e in all_new_events]
         }
 
-        # Broadcast via WebSockets
+        # Broadcast via WebSockets using non-blocking threadsafe calls
         broadcast_telemetry(telemetry)
 
         # Sleep to maintain ~30 FPS
@@ -152,29 +179,29 @@ def ai_processing_loop():
 
 
 def broadcast_telemetry(data: Dict[str, Any]):
+    if not active_websockets:
+        return
     msg_str = json.dumps(data)
     with ws_lock:
-        stale = []
-        for ws in active_websockets:
-            try:
-                asyncio.run(ws.send_text(msg_str))
-            except Exception:
-                stale.append(ws)
-        for s in stale:
-            if s in active_websockets:
-                active_websockets.remove(s)
+        if main_loop and main_loop.is_running():
+            for ws in list(active_websockets):
+                try:
+                    asyncio.run_coroutine_threadsafe(ws.send_text(msg_str), main_loop)
+                except Exception:
+                    pass
 
 
 @app.on_event("startup")
-def startup_event():
-    global is_ai_running, ai_thread
+async def startup_event():
+    global is_ai_running, ai_thread, main_loop
+    main_loop = asyncio.get_running_loop()
     # Ensure videos are available
     video_mgr.refresh_and_ensure_videos()
     # Start AI processing thread
     is_ai_running = True
     ai_thread = threading.Thread(target=ai_processing_loop, daemon=True)
     ai_thread.start()
-    print("AI Processing & Camera Pipeline started.")
+    print("AI Processing & Camera Pipeline started with parallel camera workers.")
 
 
 @app.on_event("shutdown")
@@ -295,25 +322,38 @@ def video_done():
 async def update_sensitivity(request: Request):
     data = await request.json()
     preset = data.get("preset", "balanced")
-    if preset == "party":
-        pose_tracker.gaze_thresholds["yaw_sideways_deg"] = 28.0
-        pose_tracker.gaze_thresholds["pitch_down_deg"] = -22.0
-        reaction_detector.thresholds["smile_absolute_thresh"] = 0.50
-        reaction_detector.thresholds["smile_onset_thresh"] = 0.30
-        reaction_detector.thresholds["head_flinch_angle_deg"] = 24.0
-    elif preset == "strict":
-        pose_tracker.gaze_thresholds["yaw_sideways_deg"] = 18.0
-        pose_tracker.gaze_thresholds["pitch_down_deg"] = -14.0
-        reaction_detector.thresholds["smile_absolute_thresh"] = 0.32
-        reaction_detector.thresholds["smile_onset_thresh"] = 0.16
-        reaction_detector.thresholds["head_flinch_angle_deg"] = 14.0
-    else:  # balanced
-        pose_tracker.gaze_thresholds["yaw_sideways_deg"] = 24.0
-        pose_tracker.gaze_thresholds["pitch_down_deg"] = -18.0
-        reaction_detector.thresholds["smile_absolute_thresh"] = 0.40
-        reaction_detector.thresholds["smile_onset_thresh"] = 0.22
-        reaction_detector.thresholds["head_flinch_angle_deg"] = 18.0
+    for tracker in pose_trackers.values():
+        if preset == "party":
+            tracker.gaze_thresholds["yaw_sideways_deg"] = 28.0
+            tracker.gaze_thresholds["pitch_down_deg"] = -22.0
+            reaction_detector.thresholds["smile_absolute_thresh"] = 0.50
+            reaction_detector.thresholds["smile_onset_thresh"] = 0.30
+            reaction_detector.thresholds["head_flinch_angle_deg"] = 24.0
+        elif preset == "strict":
+            tracker.gaze_thresholds["yaw_sideways_deg"] = 18.0
+            tracker.gaze_thresholds["pitch_down_deg"] = -14.0
+            reaction_detector.thresholds["smile_absolute_thresh"] = 0.32
+            reaction_detector.thresholds["smile_onset_thresh"] = 0.16
+            reaction_detector.thresholds["head_flinch_angle_deg"] = 14.0
+        else:  # balanced
+            tracker.gaze_thresholds["yaw_sideways_deg"] = 24.0
+            tracker.gaze_thresholds["pitch_down_deg"] = -18.0
+            reaction_detector.thresholds["smile_absolute_thresh"] = 0.40
+            reaction_detector.thresholds["smile_onset_thresh"] = 0.22
+            reaction_detector.thresholds["head_flinch_angle_deg"] = 18.0
     return {"success": True, "preset": preset}
+
+
+@app.post("/api/hud/toggle")
+def toggle_hud():
+    global show_hud_decorations
+    show_hud_decorations = not show_hud_decorations
+    return {"success": True, "show_decorations": show_hud_decorations}
+
+
+@app.get("/api/hud/status")
+def get_hud_status():
+    return {"show_decorations": show_hud_decorations}
 
 
 @app.post("/api/reset")

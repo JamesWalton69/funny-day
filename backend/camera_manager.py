@@ -294,7 +294,7 @@ class CameraManager:
 
     def generate_mjpeg_stream(self, cam_id: int) -> Generator[bytes, None, None]:
         """Generator yielding MJPEG multipart frames for ultra-low latency HTTP streaming."""
-        encode_params = [cv2.IMWRITE_JPEG_QUALITY, 55]
+        encode_params = [cv2.IMWRITE_JPEG_QUALITY, 60]
         while True:
             frame = self.get_annotated_frame(cam_id)
             if frame is None:
@@ -310,4 +310,4 @@ class CameraManager:
                 )
                 yield chunk
 
-            time.sleep(0.025)  # ~40 FPS stream
+            time.sleep(0.033)  # ~30 FPS stream for optimal responsiveness and smooth playback
